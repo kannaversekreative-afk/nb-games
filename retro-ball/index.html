@@ -1,0 +1,91 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#05060f" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="Retro Ball — broadcast-style basketball where every shot, block and rebound is decided by real 3D ball physics." />
+  <title>Retro Ball</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect x='3' y='1' width='10' height='14' fill='%23e8742c'/%3E%3Crect x='1' y='3' width='14' height='10' fill='%23e8742c'/%3E%3Crect x='7' y='1' width='2' height='14' fill='%235a2a10'/%3E%3Crect x='1' y='7' width='14' height='2' fill='%235a2a10'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,500;0,600;0,700;0,800;1,800&family=Inter:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="styles/main.css" />
+  <link rel="stylesheet" href="styles/hub.css" />
+</head>
+<body>
+
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+
+  <main id="stage">
+    <canvas id="game" aria-label="Retro Ball court"></canvas>
+
+    <!-- Scoreboard and play-by-play -->
+    <div id="hud" hidden>
+      <!-- Broadcast scorebug: score, period, clocks, timeouts and the bonus -->
+      <div class="scorebug">
+        <div class="sb-side" data-hud="home">
+          <span class="sb-abbr" data-hud="home-abbr"></span>
+          <span class="sb-score" data-hud="home-score"></span>
+          <span class="sb-meta"><span class="sb-tol" data-hud="home-to" aria-label="Timeouts left"></span><span class="sb-bonus" data-hud="home-bonus">Bonus</span></span>
+        </div>
+        <div class="sb-mid">
+          <span class="sb-period" data-hud="period"></span>
+          <span class="sb-time" data-hud="clock"></span>
+          <span class="sb-shot" data-hud="shot-clock"></span>
+        </div>
+        <div class="sb-side away" data-hud="away">
+          <span class="sb-score" data-hud="away-score"></span>
+          <span class="sb-abbr" data-hud="away-abbr"></span>
+          <span class="sb-meta"><span class="sb-tol" data-hud="away-to" aria-label="Timeouts left"></span><span class="sb-bonus" data-hud="away-bonus">Bonus</span></span>
+        </div>
+      </div>
+      <div class="banner" data-hud="banner" role="status" aria-live="polite"></div>
+      <!-- 2K-style shot feedback for your shots: release timing and coverage -->
+      <div class="shot-feedback" data-hud="shot-feedback" aria-live="polite"><b data-hud="fb-timing"></b><span data-hud="fb-coverage"></span></div>
+      <div class="heat" data-hud="heat" hidden><span class="heat-label" data-hud="heat-label"></span><span class="heat-bar"><i data-hud="heat-fill"></i></span></div>
+      <button class="pause-btn" data-action="pause" aria-label="Pause">II</button>
+    </div>
+
+    <!-- Touch controls (phones/tablets) -->
+    <div id="touch" hidden>
+      <div class="stick-zone" data-touch="stick-zone">
+        <div class="stick" data-touch="stick"><div class="knob" data-touch="knob"></div></div>
+      </div>
+      <div class="buttons">
+        <button class="tbtn turbo" data-button="turbo"><span>TURBO</span></button>
+        <button class="tbtn switch" data-button="switch" hidden><span>SWITCH</span></button>
+        <button class="tbtn move" data-button="move"><span>MOVE</span></button>
+        <button class="tbtn pass" data-button="pass"><span>PASS</span></button>
+        <button class="tbtn action" data-button="action"><span>SHOOT</span></button>
+      </div>
+    </div>
+
+    <!-- Menus -->
+    <div id="screens" hidden></div>
+
+    <div id="rotate" aria-hidden="true">
+      <div class="rotate-phone"></div>
+      <p>Turn your phone sideways</p>
+    </div>
+  </main>
+
+  <!-- Season-mode hub (Franchise, MyGM, Player Career): a full-page front office -->
+  <div id="hub-root" hidden></div>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
+
+</body></html>
