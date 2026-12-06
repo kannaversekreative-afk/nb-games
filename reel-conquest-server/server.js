@@ -5,13 +5,14 @@
 'use strict';
 const http=require('http'), crypto=require('crypto');
 const { WebSocketServer }=require('ws');
-const { SIM_VERSION, PREV_SIM_VERSION, sims }=require('./simhost');
+const { SIM_VERSION, PREV_SIM_VERSION, NEXT_SIM_VERSION, LATEST_VERSION, sims }=require('./simhost');
 const { monitorEventLoopDelay }=require('perf_hooks');
 
 const PORT=+process.env.PORT||8787;
 const HOST=process.env.HOST||'0.0.0.0';
 const PROTO=1;
 const TICK_MS=100;
+const SPAWN_GRACE_MS=+process.env.RC_SPAWN_GRACE_MS||8000; // load grace before tick 1 so the 15 s spawn window is fully usable
 const LOBBY_SECS=+process.env.LOBBY_SECS||45;          // public lobby countdown
 const MAX_MATCHES=+process.env.MAX_MATCHES||12;
 const MAX_CLIENTS=+process.env.MAX_CLIENTS||600;
@@ -113,7 +114,7 @@ function startMatch(L){
     tfSpan:c.duration,nukeAfter:Math.round(c.duration*0.4),spawnTime:15,label:c.label,mode:c.mode};
   const seed=crypto.randomInt(1,2**31-1);
   const humans=members.map(s=>({id:s.hid,name:s.lobbyName||s.name,color:s.color}));
-  const M={id:rid(6),seed,cfg,humans,tick:0,log:[],pending:[],hashes:new Map(),seats:new Map(),created:now(),next:now()+TICK_MS,
+  const M={id:rid(6),seed,cfg,humans,tick:0,log:[],pending:[],hashes:new Map(),seats:new Map(),created:now(),next:now()+SPAWN_GRACE_MS,
     desyncs:0,G:null,rs:0,over:false,endAt:0,label:c.label,private:L.private,sim:L.sim,E,bots:cfg.bots,tickN:0,tickSum:0,tickMax:0,hist:new Uint32Array(TICK_BUCKETS),ring:new Float32Array(600),ringT:new Float64Array(600),ringI:0};
   E.seed(seed);
   M.G=E.newGame(Object.assign({},cfg,{humans:humans.map(h=>({id:h.id,name:h.name})),unitsInStep:true,assign:E.mpAssign(cfg.diff)}));
@@ -174,7 +175,7 @@ function onMessage(ws,raw){
     seat.name=cleanName(m.name); seat.colorKey=COLORS[m.color]?m.color:'default'; if(!seat.color) seat.color=(COLORS[seat.colorKey]).slice();
     if(seat.lobby) seat.lobbyName=dedupeName(seat.lobby,seat); // a rename after joining must reach the match roster
     seat.ws=ws; seat.connected=true; seat.lost=0; ws.seat=seat;
-    send(ws,{t:'welcome',hid:seat.hid,token:seat.token,sim:seat.sim,latest:SIM_VERSION,outdated:seat.sim!==SIM_VERSION,draining:drain.on,region:REGION,lobbies:publicList(seat.sim)});
+    send(ws,{t:'welcome',hid:seat.hid,token:seat.token,sim:seat.sim,latest:LATEST_VERSION,outdated:seat.sim!==LATEST_VERSION,draining:drain.on,region:REGION,lobbies:publicList(seat.sim)});
     if(seat.match) catchup(seat); else if(seat.lobby) pushLobby(seat.lobby);
     return;
   }
@@ -279,7 +280,7 @@ function statsDoc(){
   const ms=[...matches.values()].map(matchStats); const mu=process.memoryUsage(), cu=process.cpuUsage();
   return {ok:true,time:new Date().toISOString(),uptimeSec:Math.round((now()-stats.started)/1000),draining:drain.on,
     drain:drain.on?{reason:drain.reason,sinceSec:Math.round((now()-drain.since)/1000),deadlineInSec:Math.max(0,Math.round((drain.deadline-now())/1000)),matchesLeft:matches.size}:null,
-    region:REGION,proto:PROTO,sim:{current:SIM_VERSION,previous:PREV_SIM_VERSION},limits:{maxMatches:MAX_MATCHES,maxClients:MAX_CLIENTS},
+    region:REGION,proto:PROTO,sim:{current:SIM_VERSION,previous:PREV_SIM_VERSION,next:NEXT_SIM_VERSION},limits:{maxMatches:MAX_MATCHES,maxClients:MAX_CLIENTS},
     matches:ms,
     totals:{connections:clients.size,connectionsTotal:stats.connections,lobbies:lobbies.size,matchesActive:matches.size,matchesPlayed:stats.matchesPlayed,
       desyncs:stats.desyncs,resyncs:stats.resyncs,rejoins:stats.rejoins,intents:stats.intents,rejectedIntents:stats.rejected,versionRejects:stats.versionRejects,forcedEnds:stats.forcedEnds,drainRefusals:stats.drainRefusals},
@@ -300,7 +301,7 @@ const server=http.createServer((req,res)=>{
   const url=(req.url||'/').split('?')[0];
   const head={'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'};
   const out=(code,o)=>{ res.writeHead(code,head); res.end(JSON.stringify(o)); };
-  if(url==='/health'||url==='/') return out(200,{ok:true,name:'reel-conquest-server',sim:SIM_VERSION,prevSim:PREV_SIM_VERSION,proto:PROTO,region:REGION,draining:drain.on,
+  if(url==='/health'||url==='/') return out(200,{ok:true,name:'reel-conquest-server',sim:SIM_VERSION,prevSim:PREV_SIM_VERSION,nextSim:NEXT_SIM_VERSION,proto:PROTO,region:REGION,draining:drain.on,
     clients:clients.size,lobbies:lobbies.size,matches:matches.size,uptime:Math.round((now()-stats.started)/1000)});
   if(url==='/stats'){
     if(!STATS_PUBLIC&&!authed(req)) return out(ADMIN_TOKEN?401:403,{ok:false,error:ADMIN_TOKEN?'unauthorized':'stats disabled: set ADMIN_TOKEN (send it as X-Admin-Token or Authorization: Bearer) or STATS_PUBLIC=1'});

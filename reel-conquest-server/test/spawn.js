@@ -1,13 +1,16 @@
 // Spawn-guarantee + incoming-attack event tests (Labs playtest findings, Dec 6).
+// Runs against game_next (the incoming sim).
 //  1. Clicking a free pocket inside an empire must relocate to open land nearby
 //     (claimed disk >= 25 free tiles), never a tiny enclave.
 //  2. Clicking open land places the capital at the click.
 //  3. A fully crowded click (no >=10 free tiles within 24) is rejected and an
 //     existing spawn is preserved.
 //  4. A new land attack on a human emits one 'attacked' event; merges don't re-emit.
+//  5. Auto-spawn (Brian's report): roomy disk far from capitals on an open map;
+//     guaranteed >=1 tile even when exactly one land tile is free.
 const fs=require('fs'), path=require('path'), vm=require('vm');
 const FILES=['dmath.js','maps.js','data.js','ai.js','ai-weights.js','engine.js'];
-function loadEngine(dir){ dir=dir||path.join(__dirname,'..','game'); const ctx={console:{log(){},warn(){},error(){}}}; ctx.window=ctx; ctx.globalThis=ctx; vm.createContext(ctx); for(const f of FILES) vm.runInContext(fs.readFileSync(path.join(dir,f),'utf8'),ctx,{filename:f}); return ctx.RWE; }
+function loadEngine(dir){ dir=dir||path.join(__dirname,'..','game_next'); const ctx={console:{log(){},warn(){},error(){}}}; ctx.window=ctx; ctx.globalThis=ctx; vm.createContext(ctx); for(const f of FILES) vm.runInContext(fs.readFileSync(path.join(dir,f),'utf8'),ctx,{filename:f}); return ctx.RWE; }
 let failed=false; const check=(n,ok,info)=>{ console.log((ok?'PASS ':'FAIL ')+n+(ok||!info?'':' '+JSON.stringify(info))); if(!ok) failed=true; };
 
 function setup(){
@@ -82,6 +85,20 @@ function tilesOf(G,pid){ let n=0; for(let t=0;t<G.M.N;t++) if(G.owner[t]===pid) 
   E.startAttack(D.id,H.id,50000); // merge into existing attack
   const evs2=G.events.filter(e=>e.type==='attacked');
   check('attacked: merging attack does not re-emit', evs2.length===1, {n:evs2.length});
+}
+{ // 5. auto-spawn fairness + guarantee (Brian's report)
+  const {E,G,M,H,D}=setup();
+  G.spawnLeft=0.05; E.step(0.1); // phase flip auto-spawns H
+  const d2=(H.capX-D.capX)**2+(H.capY-D.capY)**2;
+  check('autospawn: roomy disk far from the empire capital', H.spawned&&tilesOf(G,H.id)>=25&&d2>=900, {spawned:H.spawned,tiles:tilesOf(G,H.id),dist:Math.round(Math.sqrt(d2))});
+}
+{ // 5b. exactly one free land tile: auto-spawn must still claim it (no 0-tile entry)
+  const {E,G,M,H,D}=setup();
+  let lone=-1;
+  for(let t=0;t<M.N;t++){ if(M.land[t]&&!G.owner[t]){ lone=t; break; } }
+  for(let t=0;t<M.N;t++) if(M.land[t]&&t!==lone) E.setOwner(t,D.id);
+  G.spawnLeft=0.05; E.step(0.1);
+  check('autospawn: guaranteed tile on a full map', H.spawned&&tilesOf(G,H.id)>=1, {spawned:H.spawned,tiles:tilesOf(G,H.id)});
 }
 console.log(failed?'SPAWN TESTS FAILED':'SPAWN TESTS ALL PASS');
 process.exit(failed?1:0);
