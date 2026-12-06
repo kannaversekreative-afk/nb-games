@@ -226,9 +226,10 @@ function onMessage(ws,raw){
     }
   }
 }
-function onClose(ws){
+function onClose(ws,code){
   clients.delete(ws); const seat=ws.seat; if(!seat||seat.ws!==ws) return;
   seat.connected=false; seat.lost=now(); seat.ws=null;
+  console.log(`[ws] close hid=${seat.hid} code=${code} inMatch=${!!seat.match} ageSec=${Math.round((now()-(ws.born||now()))/1000)}`);
   if(seat.lobby) pushLobby(seat.lobby);
 }
 
@@ -318,10 +319,10 @@ wss.on('connection',(ws,req)=>{
   const origin=req.headers.origin||'';
   if(ORIGINS.length&&!ORIGINS.includes(origin)){ ws.close(4003,'origin'); return; }
   if(clients.size>=MAX_CLIENTS){ send(ws,{t:'error',code:'busy',msg:'The server is full right now.'}); ws.close(); return; }
-  clients.add(ws); stats.connections++; ws.alive=true; ws.rl={t:0,n:0};
+  clients.add(ws); stats.connections++; ws.alive=true; ws.rl={t:0,n:0}; ws.born=now();
   ws.on('pong',()=>{ ws.alive=true; });
   ws.on('message',d=>onMessage(ws,d));
-  ws.on('close',()=>onClose(ws));
+  ws.on('close',code=>onClose(ws,code));
   ws.on('error',()=>{});
 });
 
