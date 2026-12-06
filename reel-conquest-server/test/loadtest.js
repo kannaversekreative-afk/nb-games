@@ -16,13 +16,16 @@ class Light{ constructor(name,sim){ this.name=name; this.sim=sim; this.gaps=[]; 
   const lobbies=[];
   for(let L=0;L<LOBBIES;L++){
     const host=new SimClient(URL,'Host'+L,{sim}); await host.connect();
-    host.send({t:'create',map:MAP,mode:L%2?'teams':'ffa',duration:600,diff:'normal'}); await sleep(250);
+    host.send({t:'create',map:MAP,mode:L%2?'teams':'ffa',duration:600,diff:'normal'});
+    for(let w=0;w<40&&!host.lobby;w++) await sleep(250);
+    if(!host.lobby){ console.error('lobby create failed for Host'+L, JSON.stringify(host.lastError||host.msgs&&host.msgs.slice(-2)||'no lobby after 10s')); process.exit(2); }
     const code=host.lobby.code; const lights=[];
     for(let i=1;i<PER;i++){ const c=new Light('P'+L+'_'+i,sim); await c.connect(); c.send({t:'join',code}); lights.push(c); }
     await sleep(200); lobbies.push({host,lights,code,players:host.lobby.players.length});
   }
   console.log('lobbies',lobbies.map(l=>l.code+':'+l.players).join(' '));
   for(const l of lobbies) l.host.send({t:'start'});
+  for(const l of lobbies){ for(let w=0;w<40&&!l.host.G;w++) await sleep(250); if(!l.host.G){ console.error('match start failed for lobby '+l.code, JSON.stringify(l.host.errors||'no start after 10s (server at MAX_MATCHES?)')); process.exit(2); } }
   await sleep(1000);
   const W=lobbies[0].host.G.M.W, H=lobbies[0].host.G.M.H;
   const t0=Date.now(); const stats=[];
@@ -33,6 +36,7 @@ class Light{ constructor(name,sim){ this.name=name; this.sim=sim; this.gaps=[]; 
   }
   await sleep(1000);
   const st=await (await fetch(HTTP+'/stats',{headers:HDR})).json();
+  if(!st||!st.totals||!st.process){ console.error('stats unavailable:',JSON.stringify(st).slice(0,200),'— set ADMIN_TOKEN to the server token'); process.exit(2); }
   const all=[]; for(const l of lobbies){ all.push(...l.host.gaps.slice(20)); for(const c of l.lights) all.push(...c.gaps.slice(20)); }
   all.sort((a,b)=>a-b); const p=q=>all[Math.floor(all.length*q)];
   const res={lobbies:LOBBIES,clientsPerLobby:PER,clients:LOBBIES*PER,map:MAP,seconds:SECS,ticks:lobbies.map(l=>l.host.G.tick),

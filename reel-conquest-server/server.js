@@ -65,7 +65,7 @@ function makeLobby(kind,opts,sim){
 function lobbyInfo(L){
   return {id:L.id,kind:L.kind,private:L.private,code:L.code,label:L.cfg.label,mode:L.cfg.mode,map:L.cfg.map,max:L.cfg.max,duration:L.cfg.duration,diff:L.cfg.diff,
     host:L.host,startsIn:L.startsAt?Math.max(0,Math.ceil((L.startsAt-now())/1000)):null,
-    players:[...L.members.values()].map(s=>({id:s.hid,name:s.name,color:s.color,on:s.connected}))};
+    players:[...L.members.values()].map(s=>({id:s.hid,name:s.lobbyName||s.name,color:s.color,on:s.connected}))};
 }
 function publicList(sim){
   if(drain.on) return [];
@@ -73,13 +73,16 @@ function publicList(sim){
     count:L.members.size,startsIn:Math.max(0,Math.ceil((L.startsAt-now())/1000))}));
 }
 function pushLobby(L){ const info=lobbyInfo(L); for(const s of L.members.values()) send(s.ws,{t:'lobby',lobby:info,you:s.hid}); }
+function dedupeName(L,seat){
+  let nm=seat.name, k=2; while([...L.members.values()].some(s=>s!==seat&&(s.lobbyName||s.name)===nm)) nm=seat.name.slice(0,17)+' '+(k++);
+  return nm;
+}
 function joinLobby(seat,L){
   if(seat.match) return send(seat.ws,{t:'error',code:'inmatch',msg:'You are already in a match'});
   if(seat.lobby&&seat.lobby!==L) leaveLobby(seat);
   if(!L.members.has(seat.token)){
     if(L.members.size>=L.cfg.max) return send(seat.ws,{t:'error',code:'full',msg:'That lobby is full'});
-    let nm=seat.name, k=2; while([...L.members.values()].some(s=>s.name===nm)) nm=seat.name.slice(0,17)+' '+(k++);
-    seat.lobbyName=nm; seat.color=pickColor(L,seat.colorKey); L.members.set(seat.token,seat);
+    seat.lobbyName=dedupeName(L,seat); seat.color=pickColor(L,seat.colorKey); L.members.set(seat.token,seat);
   }
   seat.lobby=L; if(L.private&&!L.host) L.host=seat.hid;
   pushLobby(L);
@@ -169,6 +172,7 @@ function onMessage(ws,raw){
     if(m.token&&seats.has(m.token)){ seat=seats.get(m.token); if(seat.sim!==m.sim){ stats.versionRejects++; return send(ws,{t:'error',code:'version',msg:'This game version does not match your match. Reload the page to update.',sim:SIM_VERSION}); } if(seat.ws&&seat.ws!==ws){ try{ seat.ws.close(4000,'replaced'); }catch(e){} } }
     else { seat={token:rid(16),hid:nextHid++,lobby:null,match:null,pid:0,catching:false,sim:m.sim}; seats.set(seat.token,seat); }
     seat.name=cleanName(m.name); seat.colorKey=COLORS[m.color]?m.color:'default'; if(!seat.color) seat.color=(COLORS[seat.colorKey]).slice();
+    if(seat.lobby) seat.lobbyName=dedupeName(seat.lobby,seat); // a rename after joining must reach the match roster
     seat.ws=ws; seat.connected=true; seat.lost=0; ws.seat=seat;
     send(ws,{t:'welcome',hid:seat.hid,token:seat.token,sim:seat.sim,latest:SIM_VERSION,outdated:seat.sim!==SIM_VERSION,draining:drain.on,region:REGION,lobbies:publicList(seat.sim)});
     if(seat.match) catchup(seat); else if(seat.lobby) pushLobby(seat.lobby);

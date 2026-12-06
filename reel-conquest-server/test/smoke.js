@@ -8,7 +8,9 @@ let s=7; const rng=()=>{ s=(s*1103515245+12345)%2147483648; return s/2147483648;
   const sim=require('../simhost').SIM_VERSION;
   const cs=[0,1,2].map(i=>new SimClient(URL,'Tester'+i,{sim}));
   for(const c of cs) await c.connect();
-  cs[0].send({t:'create',map:process.env.MAP||'med',mode:'ffa',duration:600,diff:'normal'}); await sleep(400);
+  cs[0].send({t:'create',map:process.env.MAP||'med',mode:'ffa',duration:600,diff:'normal'});
+  for(let w=0;w<40&&!cs[0].lobby;w++) await sleep(250);
+  if(!cs[0].lobby){ console.error('lobby create failed:',JSON.stringify(cs[0].errors||'no lobby after 10s')); process.exit(2); }
   const code=cs[0].lobby.code; console.log('code',code);
   cs[1].send({t:'join',code}); cs[2].send({t:'join',code:code.toLowerCase()}); await sleep(400);
   console.log('lobby players',cs[0].lobby.players.map(p=>p.name).join(','));

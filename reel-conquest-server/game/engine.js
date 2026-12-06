@@ -346,7 +346,7 @@ function landReachable(a,d,t){
 }
 E.landReachable=landReachable;
 function startAttack(a,d,troops,seeds){
-  const A=G.players[a]; if(troops<1) return null;
+  const A=G.players[a]; troops=Math.min(troops,A.troops); if(troops<1) return null;
   if(d&&allied(a,d)) return null;
   if(d&&immune(d)) return null;
   let at=G.attacks.find(x=>x.a===a&&x.d===d&&!x.boat&&!seeds);
@@ -423,7 +423,7 @@ function coastTileOf(p,tx,ty){
   for(const t of p.border){ if(!G.M.coast[t]) continue; const x=t%W,y=(t/W)|0; const d=sq(x-tx)+sq(y-ty); if(d<bd){bd=d;best=t;} if(++k>6000) break; }
   return best;
 }
-function nearestCoastOf(o,t,maxR){
+function nearestCoastOf(o,t,maxR,fallback){
   const M=G.M,W=M.W,x0=t%W,y0=(t/W)|0;
   if(M.coast[t]&&G.owner[t]===o) return t;
   for(let r=1;r<=maxR;r++){
@@ -434,7 +434,15 @@ function nearestCoastOf(o,t,maxR){
     }
     if(best>=0) return best;
   }
-  return -1;
+  // fallback (invade path only): nearest coast tile owned by o anywhere on
+  // this land mass, so an inland invade click still lands on the target's
+  // coast. Ascending scan with strict < keeps the lowest tile index on ties
+  // (deterministic). Building placement (canPlace, maxR=6) must NOT use this:
+  // an inland port click has to keep failing with "Must be on your coast".
+  if(!fallback) return -1;
+  let best=-1,bd=1e18; const m=M.mass[t];
+  for(let q=0;q<M.N;q++){ if(M.coast[q]&&G.owner[q]===o&&M.mass[q]===m){ const d=sq(q%W-x0)+sq(((q/W)|0)-y0); if(d<bd){bd=d;best=q;} } }
+  return best;
 }
 function waterPath(s,e){
   const M=G.M,W=M.W,CS=M.CS,cw=M.cw,ch=M.ch;
@@ -475,10 +483,10 @@ function sendBoat(a,t,troops){
   if(o&&allied(a,o)) return {err:'You are allied'};
   if(o&&immune(o)) return {err:'Spawn protection'};
   const tx=t%W,ty=(t/W)|0;
-  const dst=nearestCoastOf(o,t,40); if(dst<0) return {err:'No beach to land on'};
+  const dst=nearestCoastOf(o,t,40,true); if(dst<0) return {err:'No beach to land on'};
   const src=coastTileOf(A,dst%W,(dst/W)|0); if(src<0) return {err:'You have no coast'};
   const path=waterPath(src,dst); if(!path) return {err:'No sea route'};
-  if(troops<1) return {err:'No troops'};
+  troops=Math.min(troops,A.troops); if(troops<1) return {err:'No troops'};
   A.troops-=troops; A.boats++;
   const air=G.buildings.some(b=>b.owner===a&&b.type==='airfield');
   const bt={a,troops,path,seg:1,x:path[0][0],y:path[0][1],dst,speed:air?26:18,target:o,dead:false};
@@ -824,8 +832,8 @@ function botThinkOld(p){
     for(const o of opts){ const O=G.players[o]; let s=-density(O)*1.5+cnt[o]*0.02+rnd()*20; if(O.lastAttackedBy===p.id) s+=10; if(p.lastAttackedBy===o&&G.time-p.lastAttackT<30) s+=40; if(O.traitor>G.time) s+=15; if(o===G.me) s+=8*p.ai.agg; s+=O.tiles>p.tiles*2?-20:0; if(s>bs){bs=s;best=o;} }
     const O=G.players[best];
     if(p.troops*ratio>O.troops*0.2 || p.troops>c*0.75){ startAttack(p.id,best,p.troops*(p.troops>c*0.75?0.5:ratio+0.1)); return; }
-    // ask alliance sometimes
-    if(rnd()<0.05) propose(p.id,best);
+    // ask alliance sometimes (never while fighting them)
+    if(rnd()<0.05&&!hostile(p.id,best)) propose(p.id,best);
     return;
   }
   // enclosed: boat
@@ -907,7 +915,7 @@ function botThink(p){
   const hS=S&&humLike(O), hold=hS&&S.humGrace&&G.time<S.humGrace, adv=hS&&S.humAdv?S.humAdv:1;
   if(!hold&&frac>=w.bigThr){ const send=p.troops*clamp(w.bigRatio*push,0.05,0.95); if(!hS||!S.humBig||send>O.troops*S.humBig){ startAttack(p.id,best,send); return; } }
   if(!hold&&frac>=thr){ const send=p.troops*clamp(w.aRatio*push,0.05,0.9); if(send>O.troops*w.minAdv*adv){ startAttack(p.id,best,send); return; } }
-  if(rnd()<w.allyP){ const tgt=stronger?strongest:best; if(!allied(p.id,tgt)) propose(p.id,tgt); }
+  if(rnd()<w.allyP){ const tgt=stronger?strongest:best; if(!allied(p.id,tgt)&&!hostile(p.id,tgt)) propose(p.id,tgt); }
 }
 function botBuild(p,tf){
   const w=p.w, M=G.M, W=M.W; if(p.tiles<60) return;
@@ -1001,7 +1009,7 @@ function stepCore(dt){
   for(const p of G.players){ if(!p||!p.alive||p.kind==='human') continue; if(p.think){ if(G.time>=p.ai.t) p.think(p); continue; } if(G.time>=p.ai.t){ if(p.w) botThink(p); else botThinkOld(p); } }
   if(G.tick%10===0){ let L=null; for(const p of G.players) if(p&&p.alive&&(!L||p.tiles>L.tiles)) L=p; G.leader=L?L.id:0; }
   // occasional bot alliance requests to human
-  if(!G.opts.headless && G.tick%150===0){ for(const me of G.players){ if(!me||me.kind!=='human'||!(G.time-(me.lastReq||-99)>45&&rnd()<0.25)) continue; const mid=me.id; let cand=G.players.filter(p=>p&&p.alive&&p.kind!=='human'&&p.kind!=='tribe'&&!allied(p.id,mid)&&p.tiles>0); cand=cand.filter(p=>me.seenB&&me.seenB.has(p.id)); if(cand.length&&me.alive){ const p=cand[ri(cand.length)]; if(!G.proposals.some(x=>x.a===p.id&&x.b===mid)&&me.traitor<G.time){ G.proposals.push({a:p.id,b:mid,t:G.time}); me.lastReq=G.time; if(mid===G.me) emit({type:'request',a:p.id}); } } } }
+  if(!G.opts.headless && G.tick%150===0){ for(const me of G.players){ if(!me||me.kind!=='human'||!(G.time-(me.lastReq||-99)>45&&rnd()<0.25)) continue; const mid=me.id; let cand=G.players.filter(p=>p&&p.alive&&p.kind!=='human'&&p.kind!=='tribe'&&!allied(p.id,mid)&&!hostile(p.id,mid)&&p.tiles>0); cand=cand.filter(p=>me.seenB&&me.seenB.has(p.id)); if(cand.length&&me.alive){ const p=cand[ri(cand.length)]; if(!G.proposals.some(x=>x.a===p.id&&x.b===mid)&&me.traitor<G.time){ G.proposals.push({a:p.id,b:mid,t:G.time}); me.lastReq=G.time; if(mid===G.me) emit({type:'request',a:p.id}); } } } }
   // eliminations
   for(const p of G.players){ if(!p||!p.alive) continue; if(p.tiles===0){ p.alive=false; p.eliminatedAt=G.time; p.troops=0; for(const k of [...G.allies]){ if(Math.floor(k/4096)===p.id||k%4096===p.id) G.allies.delete(k);} for(const b of G.buildings.slice()) if(b.owner===p.id) removeBuilding(b); emit({type:'eliminated',p:p.id}); } }
   if(G.tick%5===0&&!G.ff) updateLabels();
@@ -1092,10 +1100,10 @@ E.hash=function(){
   mix(G.tick); mix(rs); mix(G.phase==='play'?1:0);
   const ow=G.owner; for(let i=0;i<ow.length;i++){ h^=ow[i]; h=Math.imul(h,16777619); }
   for(const p of G.players){ if(!p) continue; fl(p.troops); fl(p.gold); mix(p.tiles); mix(p.alive?1:0); }
-  mix(G.attacks.length); for(const a of G.attacks){ mix(a.id); fl(a.troops); mix(a.front.length); }
+  mix(G.attacks.length); for(const a of G.attacks){ mix(a.id); fl(a.troops); mix(a.front.length); for(const t of a.front) mix(t); }
   for(const arr of [G.boats,G.trade,G.warships,G.fishers]){ mix(arr.length); for(const u of arr){ fl(u.x); fl(u.y); } }
-  mix(G.buildings.length); for(const b of G.buildings){ mix(b.owner); mix(b.level); }
-  mix(G.missiles.length); mix(G.allies.size); mix(G.proposals.length); mix(G.uid);
+  mix(G.buildings.length); for(const b of G.buildings){ mix(b.owner); mix(b.level); mix(b.x); mix(b.y); for(let i=0;i<b.type.length;i++) mix(b.type.charCodeAt(i)); }
+  mix(G.missiles.length); mix(G.allies.size); for(const k of G.allies) mix(k); mix(G.proposals.length); for(const pr of G.proposals){ mix(pr.a); mix(pr.b); } mix(G.uid);
   return h>>>0;
 };
 E.mpAssign=function(diff){

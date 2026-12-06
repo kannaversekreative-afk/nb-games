@@ -10,7 +10,13 @@ function boot(port,env){ const p=spawn('node',['server.js'],{cwd:path.join(__dir
   p.exited=new Promise(r=>p.on('exit',(c,sig)=>r({code:c,sig}))); return p; }
 const http=async(port,p,method,tok)=>{ const r=await fetch(`http://127.0.0.1:${port}${p}`,{method:method||'GET',headers:tok?{'X-Admin-Token':tok}:{}}); return {status:r.status,body:await r.json().catch(()=>null)}; };
 async function match(port,n,dur){ const url='ws://127.0.0.1:'+port; const cs=[]; for(let i=0;i<n;i++){ const c=new SimClient(url,'D'+i,{sim:SIM}); await c.connect(); cs.push(c); }
-  cs[0].send({t:'create',map:'med',mode:'ffa',duration:dur||120,diff:'normal'}); await sleep(300); const code=cs[0].lobby.code; for(const c of cs.slice(1)) c.send({t:'join',code}); await sleep(300); cs[0].send({t:'start'}); await sleep(800); return cs; }
+  cs[0].send({t:'create',map:'med',mode:'ffa',duration:dur||120,diff:'normal'});
+  for(let w=0;w<40&&!cs[0].lobby;w++) await sleep(250);
+  if(!cs[0].lobby) throw new Error('lobby create failed on port '+port+': '+JSON.stringify(cs[0].errors||'no lobby after 10s'));
+  const code=cs[0].lobby.code; for(const c of cs.slice(1)) c.send({t:'join',code}); await sleep(300); cs[0].send({t:'start'});
+  for(let w=0;w<40&&!cs[0].G;w++) await sleep(250);
+  if(!cs[0].G) throw new Error('match start failed on port '+port);
+  return cs; }
 const play=async(cs,ms)=>{ const t0=Date.now(); while(Date.now()-t0<ms){ for(const c of cs) if(!c.closed&&rng()<0.4) c.randomAction(rng); await sleep(250); } };
 (async()=>{
   // ---- A: graceful drain
