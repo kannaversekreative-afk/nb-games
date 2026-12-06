@@ -1,0 +1,25 @@
+# Render Blueprint for the Reel Conquest game server (single instance, US East).
+# Put this folder at the root of its own repo (or set rootDir) and create a Blueprint from it.
+services:
+  - type: web
+    runtime: docker
+    name: reel-conquest-server
+    region: virginia              # US East (ohio also works)
+    plan: 1c-2g                  # 1 CPU. 8 busy matches use ~0.5 core, 12 world matches need more than a 0.5-CPU plan. Never free (sleeps, drops matches).
+    numInstances: 1               # lobbies and matches live in memory: never scale out
+    healthCheckPath: /health
+    autoDeployTrigger: 'off'      # deploy on purpose (see README "Rollout"), not on every push
+    maxShutdownDelaySeconds: 300  # Render max. On deploy Render sends SIGTERM, the server drains, then Render force-stops it after this
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://nbaldwin098.github.io
+      - key: MAX_MATCHES
+        value: "12"
+      - key: ADMIN_TOKEN          # guards /stats and /admin/drain; Render generates it, read it in the dashboard
+        generateValue: true
+      - key: SIGTERM_DRAIN_TIMEOUT
+        value: "280"              # seconds; keep below maxShutdownDelaySeconds
+      - key: DRAIN_TIMEOUT
+        value: "1800"             # seconds; used by POST /admin/drain
+      - key: LOBBY_SECS
+        value: "45"

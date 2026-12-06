@@ -280,6 +280,9 @@ function acceptProposal(pr){
   makeAlly(pr.a,pr.b); emit({type:'allied',a:pr.a,b:pr.b});
 }
 function isHum(id){ const p=G.players[id]; return !!p&&p.kind==='human'; }
+// difficulty behaviour (tiers[diff].soft): how nations treat human players; formulas stay untouched
+const humLike=O=>!!O&&(O.kind==='human'||O.scriptedHuman===true);
+function softOf(p){ if(p.soft!==undefined) return p.soft; let s=null; if(p.kind==='nation'){ const T=ROOT.RWAI&&ROOT.RWAI.TRAINED, t=T&&T.tiers&&T.tiers[G.opts.diff||'normal']; s=t&&t.soft||null; } p.soft=s; return s; }
 E.acceptFromBot=function(botId,pid){ if(pid==null) pid=G.me; const i=G.proposals.findIndex(p=>p.a===botId&&p.b===pid); if(i>=0){ acceptProposal(G.proposals[i]); G.proposals.splice(i,1);} };
 function tickProposals(){
   for(let i=G.proposals.length-1;i>=0;i--){
@@ -288,7 +291,7 @@ function tickProposals(){
     G.proposals.splice(i,1);
     const A=G.players[pr.a],B=G.players[pr.b]; if(!A.alive||!B.alive) continue;
     let ch;
-    if(B.w){ ch = A.troops>=B.troops*B.w.allyAcc ? 0.85 : 0.12; if(A.traitor>G.time) ch=0.04; }
+    if(B.w){ ch = A.troops>=B.troops*B.w.allyAcc ? 0.85 : 0.12; if(A.traitor>G.time) ch=0.04; const S=softOf(B); if(S&&S.allyHum!=null&&humLike(A)&&!(A.traitor>G.time)) ch=Math.max(ch,S.allyHum); }
     else { ch = A.troops>=B.troops*0.6 ? 0.8 : 0.35; if(A.traitor>G.time) ch=0.1; }
     const nAllies=countAllies(B.id); if(nAllies>3) ch*=0.4;
     if(B.noAlly) ch=0;
@@ -868,17 +871,17 @@ function botBuildOld(p){
 /* ---------- trained policy bots ---------- */
 const BKEYS=[['city','bCity'],['port','bPort'],['factory','bFactory'],['post','bPost'],['sam','bSam'],['silo','bSilo'],['warship','bWarship'],['artillery','bArtillery']];
 function botThink(p){
-  const w=p.w, M=G.M, W=M.W;
-  p.ai.t=G.time+1+rnd()*1.6;
+  const w=p.w, M=G.M, W=M.W, S=softOf(p), rm=S&&S.ratio||1;
+  p.ai.t=G.time+(1+rnd()*1.6)*(S&&S.think||1);
   const c=p.cap||cap(p); const frac=p.troops/c; const tf=Math.min(1,G.time/(G.opts.tfSpan||900));
   if(rnd()<w.buildP) botBuild(p,tf);
   if(frac<Math.min(w.nThr,w.aThr,w.bigThr)) return;
   const cnt={}; let coastal=false,k=0,tot=0;
   for(const b of p.border){ if(M.coast[b]) coastal=true; for(const n of nbrs(b)){ if(n<0||!M.land[n]) continue; const o=G.owner[n]; if(o!==p.id){ cnt[o]=(cnt[o]||0)+1; tot++; } } if(++k>2000) break; }
-  const isLead=G.leader===p.id; const push=(isLead||landPct(p)>12)?1+w.endPush:1;
+  const isLead=G.leader===p.id; const push=((isLead||landPct(p)>12)?1+w.endPush:1)*rm;
   // betrayal of a weaker allied neighbour late in the match
   if(!G.teams && tf>w.betrayT && rnd()<0.25){
-    for(const o in cnt){ const id=+o; if(!id||!allied(p.id,id)) continue; const O=G.players[id]; if(p.troops>O.troops*w.betrayR){ breakAlly(p.id,id); startAttack(p.id,id,p.troops*clamp(w.bigRatio*push,0.1,0.9)); return; } }
+    for(const o in cnt){ const id=+o; if(!id||!allied(p.id,id)) continue; const O=G.players[id]; if(S&&S.noBetrayHum&&humLike(O)) continue; if(p.troops>O.troops*w.betrayR){ breakAlly(p.id,id); startAttack(p.id,id,p.troops*clamp(w.bigRatio*push,0.1,0.9)); return; } }
   }
   if(cnt[0] && frac>=w.nThr){
     if(!G.attacks.some(a=>a.a===p.id&&a.d===0) || frac>Math.min(0.95,w.nThr*1.8)){ startAttack(p.id,0,p.troops*clamp(w.nRatio*push,0.05,0.9)); return; }
@@ -897,12 +900,13 @@ function botThink(p){
     const lead=id===G.leader?clamp(landPct(O)/15,0,2):0; const rev=(p.lastAttackedBy===id&&G.time-p.lastAttackT<30)?1:0;
     if(O.troops>p.troops*1.3){ stronger=true; }
     if(O.troops>stS){ stS=O.troops; strongest=id; }
-    const s=w.wWeak*weak+w.wBorder*bord+w.wLeader*lead+(O.kind==='human'?w.wHuman:0)+w.wRevenge*rev+w.wSize*size+(O.traitor>G.time?0.5:0)+w.noise*rnd()*2;
+    const s=w.wWeak*weak+w.wBorder*bord+w.wLeader*lead+(humLike(O)?(S&&S.wHum!=null?S.wHum:w.wHuman):0)+w.wRevenge*rev+w.wSize*size+(O.traitor>G.time?0.5:0)+w.noise*rnd()*2;
     if(s>bs){bs=s;best=id;} }
   const O=G.players[best];
   const thr=w.aThr+(stronger?w.defend:0);
-  if(frac>=w.bigThr){ startAttack(p.id,best,p.troops*clamp(w.bigRatio*push,0.05,0.95)); return; }
-  if(frac>=thr){ const send=p.troops*clamp(w.aRatio*push,0.05,0.9); if(send>O.troops*w.minAdv){ startAttack(p.id,best,send); return; } }
+  const hS=S&&humLike(O), hold=hS&&S.humGrace&&G.time<S.humGrace, adv=hS&&S.humAdv?S.humAdv:1;
+  if(!hold&&frac>=w.bigThr){ const send=p.troops*clamp(w.bigRatio*push,0.05,0.95); if(!hS||!S.humBig||send>O.troops*S.humBig){ startAttack(p.id,best,send); return; } }
+  if(!hold&&frac>=thr){ const send=p.troops*clamp(w.aRatio*push,0.05,0.9); if(send>O.troops*w.minAdv*adv){ startAttack(p.id,best,send); return; } }
   if(rnd()<w.allyP){ const tgt=stronger?strongest:best; if(!allied(p.id,tgt)) propose(p.id,tgt); }
 }
 function botBuild(p,tf){
@@ -911,10 +915,10 @@ function botBuild(p,tf){
   const silos=n('silo');
   // nuke
   const nk=p.gold>=priceOf('hbomb')*w.nukeMul?'hbomb':(p.gold>=priceOf('atom')*w.nukeMul*1.5?'atom':null);
-  const NCD={easy:120,normal:75,hard:50,insane:35}[G.opts.diff||'normal']||75;
+  const S=softOf(p); const NCD=(S&&S.nukeCD)||{easy:120,normal:75,hard:50,insane:35}[G.opts.diff||'normal']||75;
   if(silos && G.time>(G.opts.nukeAfter!=null?G.opts.nukeAfter:480) && G.time>(p.nukeT||0) && G.time>(G.nukeGate||0) && nk && rnd()<w.nukeP){
-    let tgt=null; const L=G.players[G.leader];
-    if(L&&L.alive&&L.id!==p.id&&!allied(L.id,p.id)) tgt=L; else { let bs=-1; for(const q of G.players) if(q&&q.alive&&q.id!==p.id&&!allied(q.id,p.id)&&q.tiles>bs){bs=q.tiles;tgt=q;} }
+    let tgt=null; const L=G.players[G.leader]; const spare=!!(S&&S.nukeSpare&&rnd()<S.nukeSpare);
+    if(L&&L.alive&&L.id!==p.id&&!allied(L.id,p.id)&&!(spare&&humLike(L))) tgt=L; else { let bs=-1; for(const q of G.players) if(q&&q.alive&&q.id!==p.id&&!allied(q.id,p.id)&&!(spare&&humLike(q))&&q.tiles>bs){bs=q.tiles;tgt=q;} }
     if(tgt&&tgt.border.size){ const it=tgt.border.values(); let t; const skip=ri(Math.min(200,tgt.border.size)); for(let i=0;i<=skip;i++) t=it.next().value; if(launch(p.id,nk,t).ok){ p.nukeT=G.time+NCD*(0.8+rnd()*0.4); G.nukeGate=G.time+NCD/3; return; } }
   }
   const spend=p.gold*(1-w.reserve);

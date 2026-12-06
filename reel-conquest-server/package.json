@@ -8,8 +8,11 @@
   "scripts": {
     "start": "node server.js",
     "sync": "node tools/sync.js",
+    "sync:keep-prev": "KEEP_PREV=1 node tools/sync.js",
     "test": "node test/smoke.js",
-    "loadtest": "node test/loadtest.js"
+    "loadtest": "node test/loadtest.js",
+    "test:drain": "node test/drain.js",
+    "test:mixed": "node test/mixed.js"
   },
   "dependencies": {
     "ws": "^8.18.0"

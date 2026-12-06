@@ -5,7 +5,8 @@
 'use strict';
 const http=require('http'), crypto=require('crypto');
 const { WebSocketServer }=require('ws');
-const { E, SIM_VERSION }=require('./simhost');
+const { SIM_VERSION, PREV_SIM_VERSION, sims }=require('./simhost');
+const { monitorEventLoopDelay }=require('perf_hooks');
 
 const PORT=+process.env.PORT||8787;
 const HOST=process.env.HOST||'0.0.0.0';
@@ -17,6 +18,11 @@ const MAX_CLIENTS=+process.env.MAX_CLIENTS||600;
 const HASH_EVERY=50;                                     // ticks between state hash checks
 const ORIGINS=(process.env.ALLOWED_ORIGINS||'').split(',').map(s=>s.trim()).filter(Boolean);
 const REGION=process.env.REGION||'us-east';
+const ADMIN_TOKEN=process.env.ADMIN_TOKEN||'';
+const STATS_PUBLIC=process.env.STATS_PUBLIC==='1';
+const DRAIN_TIMEOUT=(+process.env.DRAIN_TIMEOUT||1800)*1000;          // POST /admin/drain: max wait for live matches
+const SIGTERM_DRAIN_TIMEOUT=(+process.env.SIGTERM_DRAIN_TIMEOUT||280)*1000; // SIGTERM (Render deploy): stay under its max 300 s shutdown delay
+const eng=v=>sims.get(v);
 
 // public lobby types; empty human slots are filled with bots when the countdown ends
 const PUBLIC={
@@ -28,7 +34,9 @@ const PRIVATE_MAPS={ med:{label:'Mediterranean',nations:13,bots:6,tribes:90,max:
 const COLORS={default:[0,62,74],gold:[45,85,62],mint:[155,55,70],violet:[268,60,74],sky:[200,70,70],rose:[335,70,76],lime:[90,60,66],coral:[14,80,70],ice:[190,40,85],crimson:[352,70,58]};
 const CODE_ABC='ABCDEFGHJKLMNPQRSTUVWXYZ';
 
-const stats={ started:Date.now(), matchesPlayed:0, desyncs:0, resyncs:0, rejoins:0, intents:0, rejected:0, maxTickMs:0 };
+const stats={ started:Date.now(), matchesPlayed:0, desyncs:0, resyncs:0, rejoins:0, intents:0, rejected:0, connections:0, versionRejects:0, forcedEnds:0, drainRefusals:0 };
+const drain={ on:false, since:0, deadline:0, reason:'' };
+const TICK_BUCKETS=400;  // lifetime tick-time histogram, 0.25 ms per bucket
 const clients=new Set();       // live sockets
 const seats=new Map();         // token -> seat {token,hid,name,color,ws,lobby,match,pid,connected,lost}
 const lobbies=new Map();       // id -> lobby
@@ -48,9 +56,9 @@ function pickColor(lobby,key){
 }
 
 /* ---------------- lobbies ---------------- */
-function makeLobby(kind,opts){
+function makeLobby(kind,opts,sim){
   const id=rid(6);
-  const L={id,kind,private:kind==='private',code:kind==='private'?newCode():null,host:null,members:new Map(),created:now(),
+  const L={id,kind,sim:sim||SIM_VERSION,private:kind==='private',code:kind==='private'?newCode():null,host:null,members:new Map(),created:now(),
     startsAt:kind==='private'?0:now()+LOBBY_SECS*1000,cfg:opts};
   lobbies.set(id,L); return L;
 }
@@ -59,8 +67,9 @@ function lobbyInfo(L){
     host:L.host,startsIn:L.startsAt?Math.max(0,Math.ceil((L.startsAt-now())/1000)):null,
     players:[...L.members.values()].map(s=>({id:s.hid,name:s.name,color:s.color,on:s.connected}))};
 }
-function publicList(){
-  return [...lobbies.values()].filter(L=>!L.private).map(L=>({id:L.id,kind:L.kind,label:L.cfg.label,mode:L.cfg.mode,map:L.cfg.map,max:L.cfg.max,
+function publicList(sim){
+  if(drain.on) return [];
+  return [...lobbies.values()].filter(L=>!L.private&&L.sim===(sim||SIM_VERSION)).map(L=>({id:L.id,kind:L.kind,label:L.cfg.label,mode:L.cfg.mode,map:L.cfg.map,max:L.cfg.max,
     count:L.members.size,startsIn:Math.max(0,Math.ceil((L.startsAt-now())/1000))}));
 }
 function pushLobby(L){ const info=lobbyInfo(L); for(const s of L.members.values()) send(s.ws,{t:'lobby',lobby:info,you:s.hid}); }
@@ -80,13 +89,21 @@ function leaveLobby(seat){
   if(L.private){ if(L.host===seat.hid){ const n=L.members.values().next().value; L.host=n?n.hid:null; } if(!L.members.size) lobbies.delete(L.id); }
   send(seat.ws,{t:'left'}); pushLobby(L);
 }
-function ensurePublic(){ for(const k of Object.keys(PUBLIC)) if(![...lobbies.values()].some(L=>L.kind===k)) makeLobby(k,Object.assign({},PUBLIC[k])); }
+// one set of public lobbies per sim version that has someone connected (the current version always)
+function activeSims(){ const v=new Set([SIM_VERSION]); for(const ws of clients) if(ws.seat&&ws.seat.sim) v.add(ws.seat.sim); return v; }
+function ensurePublic(){
+  if(drain.on) return;
+  const want=activeSims();
+  for(const v of want) for(const k of Object.keys(PUBLIC)) if(![...lobbies.values()].some(L=>L.kind===k&&L.sim===v)) makeLobby(k,Object.assign({},PUBLIC[k]),v);
+  for(const L of [...lobbies.values()]) if(!L.private&&!want.has(L.sim)&&!L.members.size) lobbies.delete(L.id);
+}
 
 /* ---------------- matches ---------------- */
 function startMatch(L){
   lobbies.delete(L.id);
   const members=[...L.members.values()];
   if(!members.length) return;
+  const X=eng(L.sim); const E=X.E;
   if(matches.size>=MAX_MATCHES){ for(const s of members){ s.lobby=null; send(s.ws,{t:'error',code:'busy',msg:'The server is full right now. Try again in a minute.'}); } return; }
   const c=L.cfg; const empty=Math.max(0,c.max-members.length);
   const cfg={map:c.map,nations:c.nations,bots:c.bots+empty,tribes:c.tribes,teams:c.teams||0,duration:c.duration,diff:c.diff,
@@ -94,7 +111,7 @@ function startMatch(L){
   const seed=crypto.randomInt(1,2**31-1);
   const humans=members.map(s=>({id:s.hid,name:s.lobbyName||s.name,color:s.color}));
   const M={id:rid(6),seed,cfg,humans,tick:0,log:[],pending:[],hashes:new Map(),seats:new Map(),created:now(),next:now()+TICK_MS,
-    desyncs:0,G:null,rs:0,over:false,endAt:0,label:c.label,private:L.private};
+    desyncs:0,G:null,rs:0,over:false,endAt:0,label:c.label,private:L.private,sim:L.sim,E,bots:cfg.bots,tickN:0,tickSum:0,tickMax:0,hist:new Uint32Array(TICK_BUCKETS),ring:new Float32Array(600),ringT:new Float64Array(600),ringI:0};
   E.seed(seed);
   M.G=E.newGame(Object.assign({},cfg,{humans:humans.map(h=>({id:h.id,name:h.name})),unitsInStep:true,assign:E.mpAssign(cfg.diff)}));
   M.rs=E.rngState();
@@ -103,11 +120,11 @@ function startMatch(L){
   matches.set(M.id,M); stats.matchesPlayed++;
   const start={t:'start',m:matchInfo(M)};
   for(const s of members) send(s.ws,Object.assign({you:s.hid},start));
-  console.log(`[match ${M.id}] start ${c.label} humans=${humans.length} bots=${cfg.bots} seed=${seed}`);
+  console.log(`[match ${M.id}] start ${c.label} sim=${L.sim} humans=${humans.length} bots=${cfg.bots} seed=${seed}`);
 }
-function matchInfo(M){ return {id:M.id,seed:M.seed,cfg:M.cfg,humans:M.humans,sim:SIM_VERSION,tick:M.tick}; }
+function matchInfo(M){ return {id:M.id,seed:M.seed,cfg:M.cfg,humans:M.humans,sim:M.sim,tick:M.tick}; }
 function tickMatch(M){
-  const t0=process.hrtime.bigint();
+  const t0=process.hrtime.bigint(); const E=M.E;
   E.swap(M.G,M.rs);
   const entries=[];
   for(const [s,c,it] of M.pending){
@@ -124,12 +141,13 @@ function tickMatch(M){
   if(entries.length) M.log.push([n,entries]);
   if(n%HASH_EVERY===0){ M.hashes.set(n,E.hash()); if(M.hashes.size>40){ const k=M.hashes.keys().next().value; M.hashes.delete(k); } }
   M.rs=E.rngState();
-  const ms=Number(process.hrtime.bigint()-t0)/1e6; if(ms>stats.maxTickMs) stats.maxTickMs=ms; stats.tickCount=(stats.tickCount||0)+1; stats.tickMsTotal=(stats.tickMsTotal||0)+ms;
-  if(M.G.over&&!M.over){ M.over=true; M.endAt=now()+120000; console.log(`[match ${M.id}] over at tick ${n}`); }
+  const ms=Number(process.hrtime.bigint()-t0)/1e6; M.tickN++; M.tickSum+=ms; if(ms>M.tickMax) M.tickMax=ms; M.hist[Math.min(TICK_BUCKETS-1,(ms*4)|0)]++; M.ring[M.ringI]=ms; M.ringT[M.ringI]=now(); M.ringI=(M.ringI+1)%600;
+  if(M.G.over&&!M.over){ M.over=true; M.endAt=now()+(drain.on?15000:120000); console.log(`[match ${M.id}] over at tick ${n}`); }
 }
 function endMatch(M,reason){
   matches.delete(M.id);
-  for(const s of M.seats.values()){ if(s.match===M){ s.match=null; send(s.ws,{t:'end',reason}); } if(!s.connected) seats.delete(s.token); }
+  const msg=reason==='update'?'This match was ended by a server update. Sorry about that!':undefined;
+  for(const s of M.seats.values()){ if(s.match===M){ s.match=null; send(s.ws,{t:'end',reason,msg}); } if(!s.connected) seats.delete(s.token); }
   console.log(`[match ${M.id}] closed (${reason}) ticks=${M.tick} desyncs=${M.desyncs}`);
 }
 function catchup(seat){
@@ -147,37 +165,39 @@ function onMessage(ws,raw){
   const rl=ws.rl; const t=now(); if(t-rl.t>1000){ rl.t=t; rl.n=0; } if(++rl.n>60) return; // flood guard
   let seat=ws.seat;
   if(m.t==='hello'){
-    if(m.proto!==PROTO||m.sim!==SIM_VERSION) return send(ws,{t:'error',code:'version',msg:'This game version does not match the server. Reload the page to update.',sim:SIM_VERSION});
-    if(m.token&&seats.has(m.token)){ seat=seats.get(m.token); if(seat.ws&&seat.ws!==ws){ try{ seat.ws.close(4000,'replaced'); }catch(e){} } }
-    else { seat={token:rid(16),hid:nextHid++,lobby:null,match:null,pid:0,catching:false}; seats.set(seat.token,seat); }
+    if(m.proto!==PROTO||!sims.has(m.sim)){ stats.versionRejects++; return send(ws,{t:'error',code:'version',msg:'This game version does not match the server. Reload the page to update.',sim:SIM_VERSION}); }
+    if(m.token&&seats.has(m.token)){ seat=seats.get(m.token); if(seat.sim!==m.sim){ stats.versionRejects++; return send(ws,{t:'error',code:'version',msg:'This game version does not match your match. Reload the page to update.',sim:SIM_VERSION}); } if(seat.ws&&seat.ws!==ws){ try{ seat.ws.close(4000,'replaced'); }catch(e){} } }
+    else { seat={token:rid(16),hid:nextHid++,lobby:null,match:null,pid:0,catching:false,sim:m.sim}; seats.set(seat.token,seat); }
     seat.name=cleanName(m.name); seat.colorKey=COLORS[m.color]?m.color:'default'; if(!seat.color) seat.color=(COLORS[seat.colorKey]).slice();
     seat.ws=ws; seat.connected=true; seat.lost=0; ws.seat=seat;
-    send(ws,{t:'welcome',hid:seat.hid,token:seat.token,sim:SIM_VERSION,region:REGION,lobbies:publicList()});
+    send(ws,{t:'welcome',hid:seat.hid,token:seat.token,sim:seat.sim,latest:SIM_VERSION,outdated:seat.sim!==SIM_VERSION,draining:drain.on,region:REGION,lobbies:publicList(seat.sim)});
     if(seat.match) catchup(seat); else if(seat.lobby) pushLobby(seat.lobby);
     return;
   }
   if(!seat) return;
   switch(m.t){
     case 'ping': return send(ws,{t:'pong',n:m.n});
-    case 'list': return send(ws,{t:'lobbies',list:publicList()});
+    case 'list': return send(ws,{t:'lobbies',list:publicList(seat.sim),draining:drain.on});
     case 'join': {
+      if(drain.on){ stats.drainRefusals++; return send(ws,DRAIN_ERR); }
       let L=null;
-      if(m.code){ const code=String(m.code).toUpperCase().replace(/[^A-Z]/g,''); L=[...lobbies.values()].find(x=>x.code===code); if(!L) return send(ws,{t:'error',code:'nocode',msg:'No lobby with that code'}); }
-      else if(m.kind&&PUBLIC[m.kind]){ ensurePublic(); L=[...lobbies.values()].find(x=>x.kind===m.kind); }
-      else if(m.id) L=lobbies.get(m.id);
+      if(m.code){ const code=String(m.code).toUpperCase().replace(/[^A-Z]/g,''); L=[...lobbies.values()].find(x=>x.code===code); if(!L) return send(ws,{t:'error',code:'nocode',msg:'No lobby with that code'}); if(L.sim!==seat.sim) return send(ws,{t:'error',code:'otherversion',msg:'That lobby runs a different game version. Reload this page to update, or ask them to.'}); }
+      else if(m.kind&&PUBLIC[m.kind]){ ensurePublic(); L=[...lobbies.values()].find(x=>x.kind===m.kind&&x.sim===seat.sim); }
+      else if(m.id){ L=lobbies.get(m.id); if(L&&L.sim!==seat.sim) L=null; }
       if(!L) return send(ws,{t:'error',code:'nolobby',msg:'That lobby is gone'});
       return joinLobby(seat,L);
     }
     case 'create': {
+      if(drain.on){ stats.drainRefusals++; return send(ws,DRAIN_ERR); }
       const mp=PRIVATE_MAPS[m.map]?m.map:'med'; const base=PRIVATE_MAPS[mp];
       const dur=[360,600,900,1200,1800].includes(m.duration)||(process.env.ALLOW_SHORT&&m.duration===120)?m.duration:600;
       const diff=['easy','normal','hard','insane'].includes(m.diff)?m.diff:'normal';
       const teams=m.mode==='teams'?3:0;
-      const L=makeLobby('private',{label:base.label+(teams?' • 3 Teams':''),mode:teams?'teams':'ffa',map:mp,nations:base.nations,bots:m.bots===false?0:base.bots,tribes:base.tribes,teams,max:base.max,duration:dur,diff,fill:m.bots!==false});
+      const L=makeLobby('private',{label:base.label+(teams?' • 3 Teams':''),mode:teams?'teams':'ffa',map:mp,nations:base.nations,bots:m.bots===false?0:base.bots,tribes:base.tribes,teams,max:base.max,duration:dur,diff,fill:m.bots!==false},seat.sim);
       if(m.bots===false) L.cfg.fillBots=false;
       return joinLobby(seat,L);
     }
-    case 'start': { const L=seat.lobby; if(!L||!L.private||L.host!==seat.hid) return; if(L.cfg.fillBots===false) L.cfg.max=L.members.size; return startMatch(L); }
+    case 'start': { const L=seat.lobby; if(!L||!L.private||L.host!==seat.hid) return; if(drain.on){ return send(ws,DRAIN_ERR); } if(L.cfg.fillBots===false) L.cfg.max=L.members.size; return startMatch(L); }
     case 'leave': {
       if(seat.lobby) leaveLobby(seat);
       if(seat.match){ const M=seat.match; seat.match=null; M.seats.delete(seat.hid); if(!M.seats.size) endMatch(M,'empty'); send(ws,{t:'left'}); }
@@ -208,23 +228,93 @@ function onClose(ws){
   if(seat.lobby) pushLobby(seat.lobby);
 }
 
+/* ---------------- drain mode ---------------- */
+// Drain: no new lobbies or joins; running matches finish; then exit 0. Triggered by SIGTERM (host deploy) or POST /admin/drain.
+function startDrain(reason,timeoutMs){
+  if(drain.on) return false;
+  drain.on=true; drain.since=now(); drain.reason=reason; drain.deadline=now()+timeoutMs;
+  console.log(`[drain] started (${reason}); ${matches.size} match(es) running, deadline in ${Math.round(timeoutMs/1000)}s`);
+  const info={t:'draining',msg:'The server is updating. Your match will finish normally; new matches can start again shortly.',etaSec:Math.round(timeoutMs/1000)};
+  for(const L of [...lobbies.values()]){ for(const s of [...L.members.values()]){ L.members.delete(s.token); s.lobby=null; send(s.ws,{t:'left'}); send(s.ws,DRAIN_ERR); } lobbies.delete(L.id); }
+  for(const ws of clients) send(ws,info);
+  checkDrain(); return true;
+}
+function cancelDrain(){ if(!drain.on||drain.reason==='SIGTERM') return false; drain.on=false; drain.since=0; drain.deadline=0; console.log('[drain] cancelled'); ensurePublic(); for(const ws of clients) send(ws,{t:'draining',off:true}); return true; }
+function shutdown(code){
+  for(const ws of clients){ try{ ws.close(1001,'restart'); }catch(e){} }
+  server.close(); setTimeout(()=>process.exit(code),400).unref();
+}
+function checkDrain(){
+  if(!drain.on) return;
+  if(!matches.size){ console.log('[drain] no matches left, exiting'); shutdown(0); return; }
+  if(now()>=drain.deadline){
+    console.log(`[drain] deadline reached, ending ${matches.size} match(es) by server update`);
+    for(const M of [...matches.values()]){ stats.forcedEnds++; endMatch(M,'update'); }
+    shutdown(0);
+  }
+}
+setInterval(checkDrain,500).unref();
+
+/* ---------------- stats ---------------- */
+const loop=monitorEventLoopDelay({resolution:10}); loop.enable();
+let cpuLast=process.cpuUsage(), cpuT=now(), cpu5=0; const cpuHist=[];
+setInterval(()=>{ const u=process.cpuUsage(), t=now(); const d=(u.user-cpuLast.user+u.system-cpuLast.system)/1000/(t-cpuT)*100; cpuLast=u; cpuT=t; cpu5=d; cpuHist.push(d); if(cpuHist.length>12) cpuHist.shift(); },5000).unref();
+const r2=x=>+x.toFixed(2);
+const lag=ns=>r2(Math.max(0,ns/1e6-10)); // monitorEventLoopDelay reports timer interval + delay; subtract the 10 ms resolution
+function histP(h,n,q){ if(!n) return 0; let acc=0; const target=Math.ceil(n*q); for(let i=0;i<h.length;i++){ acc+=h[i]; if(acc>=target) return (i+1)/4; } return h.length/4; }
+function matchStats(M){
+  const t=now(); const w=[]; for(let i=0;i<600;i++) if(M.ringT[i]&&t-M.ringT[i]<=60000) w.push(M.ring[i]); w.sort((a,b)=>a-b);
+  const conn=[...M.seats.values()].filter(s=>s.connected).length;
+  return {id:M.id,version:M.sim,label:M.label,private:M.private,humans:M.humans.length,connected:conn,clients:conn,bots:M.bots,tick:M.tick,over:M.over,ageSec:Math.round((t-M.created)/1000),
+    avgTickMs:M.tickN?r2(M.tickSum/M.tickN):0,p95TickMs:r2(histP(M.hist,M.tickN,0.95)),maxTickMs:r2(M.tickMax),
+    last60sTickMs:{n:w.length,avg:w.length?r2(w.reduce((a,b)=>a+b,0)/w.length):0,p95:w.length?r2(w[Math.min(w.length-1,Math.floor(w.length*0.95))]):0,max:w.length?r2(w[w.length-1]):0},
+    desyncs:M.desyncs};
+}
+function statsDoc(){
+  const ms=[...matches.values()].map(matchStats); const mu=process.memoryUsage(), cu=process.cpuUsage();
+  return {ok:true,time:new Date().toISOString(),uptimeSec:Math.round((now()-stats.started)/1000),draining:drain.on,
+    drain:drain.on?{reason:drain.reason,sinceSec:Math.round((now()-drain.since)/1000),deadlineInSec:Math.max(0,Math.round((drain.deadline-now())/1000)),matchesLeft:matches.size}:null,
+    region:REGION,proto:PROTO,sim:{current:SIM_VERSION,previous:PREV_SIM_VERSION},limits:{maxMatches:MAX_MATCHES,maxClients:MAX_CLIENTS},
+    matches:ms,
+    totals:{connections:clients.size,connectionsTotal:stats.connections,lobbies:lobbies.size,matchesActive:matches.size,matchesPlayed:stats.matchesPlayed,
+      desyncs:stats.desyncs,resyncs:stats.resyncs,rejoins:stats.rejoins,intents:stats.intents,rejectedIntents:stats.rejected,versionRejects:stats.versionRejects,forcedEnds:stats.forcedEnds,drainRefusals:stats.drainRefusals},
+    process:{cpuPct:r2(cpu5),cpuPct60s:cpuHist.length?r2(cpuHist.reduce((a,b)=>a+b,0)/cpuHist.length):0,cpuUserMs:Math.round(cu.user/1000),cpuSystemMs:Math.round(cu.system/1000),
+      rssMB:Math.round(mu.rss/1048576),heapUsedMB:Math.round(mu.heapUsed/1048576),node:process.version,
+      eventLoopLagMs:{mean:lag(loop.mean),p99:lag(loop.percentile(99)),max:lag(loop.max)}}};
+}
+setInterval(()=>loop.reset(),60000).unref();
+function authed(req){
+  if(!ADMIN_TOKEN) return false;
+  let tok=req.headers['x-admin-token']||''; const a=req.headers['authorization']||''; if(!tok&&/^Bearer /i.test(a)) tok=a.slice(7);
+  const A=Buffer.from(String(tok)), B=Buffer.from(ADMIN_TOKEN); return A.length===B.length&&crypto.timingSafeEqual(A,B);
+}
+
 /* ---------------- http + ws ---------------- */
+const DRAIN_ERR={t:'error',code:'draining',msg:'The server is updating. Try again shortly.'};
 const server=http.createServer((req,res)=>{
   const url=(req.url||'/').split('?')[0];
   const head={'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'};
-  if(url==='/health'||url==='/'){ res.writeHead(200,head); return res.end(JSON.stringify({ok:true,name:'reel-conquest-server',sim:SIM_VERSION,proto:PROTO,region:REGION,
-    clients:clients.size,lobbies:lobbies.size,matches:matches.size,uptime:Math.round((now()-stats.started)/1000)})); }
-  if(url==='/stats'){ res.writeHead(200,head); return res.end(JSON.stringify(Object.assign({clients:clients.size,lobbies:lobbies.size,matches:matches.size,
-    avgTickMs:stats.tickCount?+(stats.tickMsTotal/stats.tickCount).toFixed(3):0,cpu:process.cpuUsage(),rssMB:Math.round(process.memoryUsage().rss/1048576),
-    perMatch:[...matches.values()].map(M=>({id:M.id,label:M.label,tick:M.tick,humans:M.humans.length,connected:[...M.seats.values()].filter(s=>s.connected).length,desyncs:M.desyncs}))},stats))); }
-  res.writeHead(404,head); res.end('{"ok":false}');
+  const out=(code,o)=>{ res.writeHead(code,head); res.end(JSON.stringify(o)); };
+  if(url==='/health'||url==='/') return out(200,{ok:true,name:'reel-conquest-server',sim:SIM_VERSION,prevSim:PREV_SIM_VERSION,proto:PROTO,region:REGION,draining:drain.on,
+    clients:clients.size,lobbies:lobbies.size,matches:matches.size,uptime:Math.round((now()-stats.started)/1000)});
+  if(url==='/stats'){
+    if(!STATS_PUBLIC&&!authed(req)) return out(ADMIN_TOKEN?401:403,{ok:false,error:ADMIN_TOKEN?'unauthorized':'stats disabled: set ADMIN_TOKEN (send it as X-Admin-Token or Authorization: Bearer) or STATS_PUBLIC=1'});
+    return out(200,statsDoc());
+  }
+  if(url==='/admin/drain'||url==='/admin/undrain'){
+    if(req.method!=='POST') return out(405,{ok:false,error:'use POST'});
+    if(!authed(req)) return out(ADMIN_TOKEN?401:403,{ok:false,error:ADMIN_TOKEN?'unauthorized':'admin disabled: set ADMIN_TOKEN'});
+    if(url==='/admin/drain'){ const started=startDrain('admin',DRAIN_TIMEOUT); return out(200,{ok:true,draining:true,started,matchesLeft:matches.size,deadlineInSec:Math.max(0,Math.round((drain.deadline-now())/1000))}); }
+    return out(200,{ok:true,cancelled:cancelDrain(),draining:drain.on});
+  }
+  out(404,{ok:false});
 });
 const wss=new WebSocketServer({server,maxPayload:8*1024,perMessageDeflate:false});
 wss.on('connection',(ws,req)=>{
   const origin=req.headers.origin||'';
   if(ORIGINS.length&&!ORIGINS.includes(origin)){ ws.close(4003,'origin'); return; }
   if(clients.size>=MAX_CLIENTS){ send(ws,{t:'error',code:'busy',msg:'The server is full right now.'}); ws.close(); return; }
-  clients.add(ws); ws.alive=true; ws.rl={t:0,n:0};
+  clients.add(ws); stats.connections++; ws.alive=true; ws.rl={t:0,n:0};
   ws.on('pong',()=>{ ws.alive=true; });
   ws.on('message',d=>onMessage(ws,d));
   ws.on('close',()=>onClose(ws));
@@ -252,13 +342,15 @@ setInterval(()=>{
     if(L.private&&t-L.created>30*60000){ for(const s of [...L.members.values()]){ leaveLobby(s); send(s.ws,{t:'error',code:'expired',msg:'The private lobby expired'}); } lobbies.delete(L.id); continue; }
     if(L.members.size) pushLobby(L);
   }
-  const list=JSON.stringify({t:'lobbies',list:publicList()});
-  for(const ws of clients){ const s=ws.seat; if(s&&!s.match&&ws.readyState===1) ws.send(list); }
+  const lists=new Map();
+  for(const ws of clients){ const s=ws.seat; if(!s||s.match||ws.readyState!==1) continue; let l=lists.get(s.sim); if(!l){ l=JSON.stringify({t:'lobbies',list:publicList(s.sim),draining:drain.on}); lists.set(s.sim,l); } ws.send(l); }
   for(const [tok,s] of seats) if(!s.connected&&!s.lobby&&!s.match&&t-s.lost>60000) seats.delete(tok);
 },1000);
 // dead socket sweep
 setInterval(()=>{ for(const ws of clients){ if(!ws.alive){ ws.terminate(); continue; } ws.alive=false; try{ ws.ping(); }catch(e){} } },15000);
 
 ensurePublic();
-server.listen(PORT,HOST,()=>console.log(`Reel Conquest server on ${HOST}:${PORT} sim=${SIM_VERSION} region=${REGION}`));
-process.on('SIGTERM',()=>{ console.log('shutting down'); for(const ws of clients){ try{ ws.close(1001,'restart'); }catch(e){} } server.close(()=>process.exit(0)); setTimeout(()=>process.exit(0),3000); });
+server.listen(PORT,HOST,()=>console.log(`Reel Conquest server on ${HOST}:${PORT} sim=${SIM_VERSION} prev=${PREV_SIM_VERSION||'-'} region=${REGION} maxMatches=${MAX_MATCHES} stats=${STATS_PUBLIC?'public':ADMIN_TOKEN?'token':'off'}`));
+let sigs=0;
+process.on('SIGTERM',()=>{ if(++sigs>1){ console.log('second SIGTERM, exiting now'); for(const M of [...matches.values()]) endMatch(M,'update'); shutdown(0); return; } console.log('SIGTERM: draining'); if(!startDrain('SIGTERM',SIGTERM_DRAIN_TIMEOUT)) { /* already draining (admin): keep the shorter deadline */ drain.deadline=Math.min(drain.deadline,now()+SIGTERM_DRAIN_TIMEOUT); } });
+process.on('SIGINT',()=>{ console.log('SIGINT: exiting now'); for(const M of [...matches.values()]) endMatch(M,'update'); shutdown(0); });
