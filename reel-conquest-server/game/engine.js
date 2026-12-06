@@ -247,18 +247,46 @@ function spawnBot(p){
   if(!s) s=randomLand();
   if(s) claimDisk(p,s[0],s[1],p.kind==='tribe'?3:4);
 }
+function diskFree(cx,cy,r,pid){
+  const M=G.M; const m=M.mass[cy*M.W+cx]; let n=0;
+  for(let y=cy-r;y<=cy+r;y++) for(let x=cx-r;x<=cx+r;x++){
+    if(x<0||y<0||x>=M.W||y>=M.H) continue; if(sq(x-cx)+sq(y-cy)>r*r+1) continue;
+    const t=y*M.W+x; if(M.land[t]&&M.mass[t]===m&&(!G.owner[t]||G.owner[t]===pid)) n++;
+  }
+  return n;
+}
 function placeHuman(x,y,pid){
   if(pid==null) pid=G.me; const M=G.M, me=G.players[pid]; if(!me) return false; x|=0; y|=0; const t=y*M.W+x;
   if(x<0||y<0||x>=M.W||y>=M.H||!M.land[t]) return false;
   if(G.owner[t]&&G.owner[t]!==pid) return false;
+  // Spawn guarantee: the claimed disk must have real room. A click on a free
+  // tile inside someone else's empire used to yield a tiny enclave; now we
+  // relocate to the nearest spot around the click (same land mass) whose
+  // radius-4 disk has enough free tiles, preferring distance from other
+  // capitals. Deterministic scan (ascending, strict improvement wins).
+  const m=M.mass[t]; let best=null;
+  for(let pass=0;pass<3&&!best;pass++){
+    for(let dy=-40;dy<=40;dy++) for(let dx=-40;dx<=40;dx++){
+      const cx=x+dx, cy=y+dy; if(cx<0||cy<0||cx>=M.W||cy>=M.H) continue;
+      const c=cy*M.W+cx; if(!M.land[c]||M.mass[c]!==m||(G.owner[c]&&G.owner[c]!==pid)) continue;
+      const free=diskFree(cx,cy,4,pid); if(free<(pass<2?25:10)) continue;
+      if(pass===0){ let near=false; for(const p of G.players){ if(p&&p!==me&&p.spawned&&sq(p.capX-cx)+sq(p.capY-cy)<100){ near=true; break; } } if(near) continue; }
+      const d=sq(dx)+sq(dy);
+      if(!best||free>best.free||(free===best.free&&d<best.d)) best={x:cx,y:cy,free,d};
+    }
+  }
+  if(!best) return false;
   // clear old
   if(me.spawned){ for(let k=0;k<M.N;k++) if(G.owner[k]===pid) setOwner(k,0); }
-  claimDisk(me,x,y,4);
+  claimDisk(me,best.x,best.y,4);
   return true;
 }
 E.placeHuman=placeHuman;
 E.respawn=function(p,x,y){ const M=G.M; for(let k=0;k<M.N;k++) if(G.owner[k]===p.id) setOwner(k,0); claimDisk(p,x,y,4); };
-function autoSpawnHuman(me){ if(!me) me=G.players[G.me]; if(!me||me.spawned) return; for(let i=0;i<50;i++){ const r=randomLand(); if(r){ const s=freeSpot(r[0],r[1],2,14); if(s){ claimDisk(me,s[0],s[1],4); return; } } } }
+function autoSpawnHuman(me){ if(!me) me=G.players[G.me]; if(!me||me.spawned) return; let best=null;
+  for(let i=0;i<60;i++){ const r=randomLand(); if(!r) continue; const s=freeSpot(r[0],r[1],2,14); if(!s) continue;
+    const free=diskFree(s[0],s[1],4,me.id); if(!best||free>best.free) best={x:s[0],y:s[1],free}; if(free>=40) break; }
+  if(best) claimDisk(me,best.x,best.y,4); }
 
 /* ---------- alliances ---------- */
 function akey(a,b){ return a<b?a*4096+b:b*4096+a; }
@@ -357,7 +385,7 @@ function startAttack(a,d,troops,seeds){
   if(!at.front.length) return null;
   A.troops-=troops;
   G.attacks.push(at);
-  if(d){ const D=G.players[d]; D.lastAttackedBy=a; D.lastAttackT=G.time; }
+  if(d){ const D=G.players[d]; D.lastAttackedBy=a; D.lastAttackT=G.time; if(D.kind==='human') emit({type:'attacked',a,d}); }
   return at;
 }
 E.startAttack=startAttack;
@@ -516,7 +544,7 @@ function landBoat(b){
   A.troops+=0; const at={a:b.a,d:o,troops:b.troops,front:[],inF:new Set(),boat:true};
   for(const n of nbrs(t)) addFront(at,n);
   if(at.front.length) G.attacks.push(at); else A.troops+=b.troops;
-  if(O){ O.lastAttackedBy=b.a; O.lastAttackT=G.time; }
+  if(O){ O.lastAttackedBy=b.a; O.lastAttackT=G.time; if(O.kind==='human') emit({type:'attacked',a:b.a,d:o,boat:true}); }
 }
 
 /* ---------- buildings ---------- */
