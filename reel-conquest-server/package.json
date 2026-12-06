@@ -1,0 +1,17 @@
+{
+  "name": "reel-conquest-server",
+  "version": "1.0.0",
+  "description": "Reel Conquest online game server (lockstep lobbies) by Aorila Studios",
+  "private": true,
+  "main": "server.js",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "sync": "node tools/sync.js",
+    "test": "node test/smoke.js",
+    "loadtest": "node test/loadtest.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
